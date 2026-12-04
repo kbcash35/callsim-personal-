@@ -93,6 +93,11 @@
   .rot { transform: rotate(135deg); }
   .inc-actions { display: flex; justify-content: space-between; padding: 0 22px; }
   .inc-actions .cb { font-size: 15px; }
+  .who { touch-action: manipulation; }
+  .ai-dot { position: fixed; right: 14px; bottom: calc(var(--sb) + 10px); width: 5px; height: 5px; border-radius: 50%;
+    background: rgba(255,255,255,.28); display: none; z-index: 5; pointer-events: none; }
+  .ai-dot.on { display: block; }
+  .ai-dot.connecting { display: block; animation: pulse 1s ease-in-out infinite; }
   .diag { color: rgba(255,255,255,.5); font-size: 12px; margin-top: 8px; }
   .status-err { color: #ff9f0a; font-size: 14px; margin-top: 10px; -webkit-user-select: text; user-select: text; }
   .pulse { animation: pulse 1.6s ease-in-out infinite; }
@@ -158,7 +163,7 @@
   <div class="field"><label>API key</label><input id="s-key" type="password" autocomplete="off" placeholder="Paste your Gemini API key">
     <div class="hint">Stored only on this device (browser storage). Never put it in the GitHub repo.</div></div>
   <div class="field"><label>Model</label><input id="s-model" autocapitalize="off" autocorrect="off"></div>
-  <div class="field"><label>Max call length (minutes)</label><input id="s-max" type="number" min="1" max="30"></div>
+  <div class="field"><label>Max AI voice time per call (minutes)</label><input id="s-max" type="number" min="1" max="30"></div>
   <div class="field"><label>Call language</label><input id="s-lang" placeholder="English">
     <div class="hint">Callers always speak this language. Default: English.</div></div>
   <div class="field"><label>Your first name (optional)</label><input id="s-me" placeholder="So callers can use it"></div>
@@ -212,6 +217,7 @@
   </div>
 </section>
 
+<div class="ai-dot" id="ai-dot"></div>
 <div class="sheet-bg" id="sheet"><div class="sheet" id="sheet-inner"></div></div>
 <div class="toast" id="toast"></div>
 
@@ -303,8 +309,8 @@ function openSheet(c) {
   const paintSeg = () => {
     g1.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.m === callMode));
     g1.querySelector(".seg-hint").textContent = callMode === "screen"
-      ? "Silent call screen with a running timer. No mic, no AI, no cost."
-      : "Live AI conversation (uses your Gemini key).";
+      ? "Starts silent and free. Double-tap their photo during the call to bring in the AI voice."
+      : "Starts with the AI voice. Double-tap their photo during the call to go silent (free).";
   };
   g1.querySelectorAll(".seg button").forEach((b) => (b.onclick = () => { callMode = b.dataset.m; store.set("cs.mode", callMode); paintSeg(); }));
   paintSeg();
@@ -410,7 +416,10 @@ $("btn-new").onclick = () => openEdit(null);
 function systemPrompt(c, direction) {
   const lang = settings.language || "English";
   const me = settings.me ? `The user's name is ${settings.me}.` : "";
-  const who = direction === "incoming"
+  const mins = call.startedAt ? Math.max(1, Math.round((Date.now() - call.startedAt) / 60000)) : 0;
+  const who = direction === "midcall"
+    ? `You and the user have ALREADY been talking on this call for about ${mins} minute${mins === 1 ? "" : "s"}. Act like you're in the middle of a relaxed, ongoing conversation. Never greet them or act like the call just started.`
+    : direction === "incoming"
     ? "YOU placed this call to the user."
     : "The USER is calling YOU. Answer the phone naturally (e.g. 'Hello?' or 'Hey!') and let them lead.";
   return [
@@ -462,6 +471,7 @@ const call = {
   ctx: null, stream: null, node: null, sink: null, sources: new Set(), nextTime: 0, holdUntil: 0,
   muted: false, startedAt: 0, timer: null, maxTimer: null, wakeLock: null, ringNodes: [],
   gotAudio: false, usage: { prompt: 0, response: 0, turns: 0 }, ending: false,
+  aiOn: false, aiGen: 0, aiStartedAt: 0, aiSeconds: 0, midcall: false,
 };
 
 function b64FromBuffer(buf) {
@@ -495,7 +505,8 @@ async function ensureRunning(ctx) {
 async function openAudio() {
   if (!primed) primeAudio();
   let { mic, ctx } = primed; primed = null;
-  call.stream = await mic;
+  let stream;
+  try { stream = await mic; } catch (e) { try { ctx.close(); } catch {} throw e; }
   // iPhone quirk: a context created before the mic switches iOS into "call" mode can stay silent.
   // If it isn't running after the mic is live, replace it (capturing pages are allowed to play audio).
   if (!(await ensureRunning(ctx))) {
@@ -506,10 +517,9 @@ async function openAudio() {
   ctx.onstatechange = () => {
     if (call.active && call.ctx === ctx && ctx.state !== "running" && ctx.state !== "closed") ctx.resume().catch(() => {});
   };
-  call.ctx = ctx;
   const url = URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "application/javascript" }));
   await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
-  const src = ctx.createMediaStreamSource(call.stream);
+  const src = ctx.createMediaStreamSource(stream);
   const node = new AudioWorkletNode(ctx, "capture-16k");
   const sink = ctx.createGain(); sink.gain.value = 0;      // keeps the worklet pulled by the graph, silently
   src.connect(node); node.connect(sink); sink.connect(ctx.destination);
@@ -517,7 +527,7 @@ async function openAudio() {
     if (!call.ready || call.muted || !call.ws || call.ws.readyState !== 1) return;
     call.ws.send(`{"realtimeInput":{"audio":{"data":"${b64FromBuffer(e.data)}","mimeType":"audio/pcm;rate=16000"}}}`);
   };
-  call.node = node; call.sink = sink;
+  return { ctx, stream, node, sink };
 }
 
 function playPcm24k(b64) {
@@ -535,7 +545,7 @@ function playPcm24k(b64) {
   s.start(t); call.nextTime = t + buf.duration;
   call.sources.add(s); s.onended = () => call.sources.delete(s);
   call.chunks++;
-  if (!call.gotAudio) { call.gotAudio = true; onAnswered(t); }
+  if (!call.gotAudio) { call.gotAudio = true; setAiUI("on"); onAnswered(t); }
 }
 
 function flushPlayback() {          // barge-in: stop the AI mid-word
@@ -543,16 +553,18 @@ function flushPlayback() {          // barge-in: stop the AI mid-word
   call.sources.clear(); call.nextTime = 0;
 }
 
-function connectGemini() {
+function connectGemini(gen) {
   const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(settings.apiKey)}`;
   const ws = new WebSocket(url); call.ws = ws;
   const c = call.caller;
+  const live = () => gen === call.aiGen && call.active && !call.ending;
   ws.onopen = () => {
+    if (!live()) return ws.close();
     ws.send(JSON.stringify({ setup: {
       model: `models/${settings.model}`,
       generationConfig: { responseModalities: ["AUDIO"],
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: c.voice || "Puck" } } } },
-      systemInstruction: { parts: [{ text: systemPrompt(c, call.direction) }] },
+      systemInstruction: { parts: [{ text: systemPrompt(c, call.midcall ? "midcall" : call.direction) }] },
       contextWindowCompression: { triggerTokens: COMPRESSION_TRIGGER, slidingWindow: { targetTokens: COMPRESSION_TRIGGER / 2 } },
       realtimeInputConfig: { automaticActivityDetection: {
         startOfSpeechSensitivity: "START_SENSITIVITY_HIGH", endOfSpeechSensitivity: "END_SENSITIVITY_HIGH",
@@ -560,17 +572,20 @@ function connectGemini() {
     } }));
   };
   ws.onmessage = async (ev) => {
+    if (!live()) return;
     const text = typeof ev.data === "string" ? ev.data : await ev.data.text();
     let m; try { m = JSON.parse(text); } catch { return; }
     if (m.setupComplete) {
       call.ready = true;
       setTimeout(() => {
-        if (!call.active || call.ending || call.ws !== ws) return;
+        if (!live() || call.ws !== ws) return;
         const st = call.ctx ? call.ctx.state : "none";
         if (!call.gotAudio) $("call-diag").textContent = `Connected, waiting for voice… (audio ${st})`;
         else if (st !== "running") $("call-diag").textContent = `Voice arriving but audio is ${st}. Tap the screen.`;
       }, 6000);
-      const kick = call.direction === "incoming"
+      const kick = call.midcall
+        ? "[You're already mid-conversation with the user. Pick the thread back up with ONE short, casual line, like continuing a thought, reacting ('mm-hm, yeah'), or asking 'so what happened after that?'. Then let them talk. Do not greet them.]"
+        : call.direction === "incoming"
         ? "[The call just connected — you called them. Greet them the way your persona naturally would, in one short sentence, then get to why you're calling.]"
         : "[Your phone is ringing and you just picked up. Answer it naturally in a few words.]";
       ws.send(JSON.stringify({ realtimeInput: { text: kick } }));
@@ -589,18 +604,21 @@ function connectGemini() {
   };
   ws.onerror = () => {};
   ws.onclose = (ev) => {
-    if (!call.active || call.ending) return;
+    if (!live()) return;
     const why = ev.reason || `connection closed (${ev.code})`;
-    if (!call.gotAudio) { showCallError(friendlyError(why)); endCall(true, 2600); }
-    else endCall(true);
+    if (!call.gotAudio && !call.midcall && !call.startedAt) {
+      showCallError(friendlyError(why)); endCall(true, 2600);      // the call never connected at all
+    } else {
+      stopAI(call.gotAudio ? "" : friendlyError(why, "AI voice unavailable"));               // AI dropped: stay on a silent call
+    }
   };
 }
 
-function friendlyError(r) {
-  if (/API key|PERMISSION|401|403/i.test(r)) return "Call failed: check your API key in Settings.";
-  if (/not found|404|model/i.test(r)) return `Call failed: model "${settings.model}" not available. ${r}`;
-  if (/quota|429|RESOURCE_EXHAUSTED/i.test(r)) return "Call failed: quota or rate limit reached.";
-  return "Call failed: " + r;
+function friendlyError(r, prefix = "Call failed") {
+  if (/API key|PERMISSION|401|403/i.test(r)) return `${prefix}: check your API key in Settings.`;
+  if (/not found|404|model/i.test(r)) return `${prefix}: model "${settings.model}" not available. ${r}`;
+  if (/quota|429|RESOURCE_EXHAUSTED/i.test(r)) return `${prefix}: quota or rate limit reached.`;
+  return `${prefix}: ${r}`;
 }
 
 /* ---------------- tones (generic, synthesized) ---------------- */
@@ -671,9 +689,12 @@ function requireKey() {
 }
 
 /* ---------------- call lifecycle ---------------- */
+/* The call (screen + timer) and the AI voice are separate. The AI can join and leave
+   any number of times during one call: tap SPEAKER to toggle. Silent time costs nothing. */
 async function beginCall(c, direction) {
   Object.assign(call, { active: true, ending: false, caller: c, direction, ready: false, muted: false, gotAudio: false,
-    nextTime: 0, holdUntil: 0, startedAt: 0, chunks: 0, usage: { prompt: 0, response: 0, turns: 0 } });
+    nextTime: 0, holdUntil: 0, startedAt: 0, chunks: 0, usage: { prompt: 0, response: 0, turns: 0 },
+    aiOn: false, aiStartedAt: 0, aiSeconds: 0, midcall: false });
   $("call-name").textContent = c.name; paintAvatar($("call-av"), c);
   $("call-bg").style.backgroundImage = c.photo ? `url(${c.photo})` : "";
   $("call-err").textContent = ""; $("call-diag").textContent = "";
@@ -681,42 +702,85 @@ async function beginCall(c, direction) {
   $("call-status").textContent = direction === "incoming" ? "00:00" : "calling…";
   $("call-status").classList.toggle("pulse", direction === "outgoing");
   show("v-call"); acquireWakeLock();
-  call.screenOnly = callMode === "screen";
 
-  if (call.screenOnly) {
+  if (callMode === "screen") {
     // No mic, no network, no cost. Outgoing shows "calling…" briefly, like a real call connecting.
     if (direction === "incoming") startTimer();
-    else setTimeout(() => { if (call.active && !call.ending) { $("call-status").classList.remove("pulse"); startTimer(); } }, 3500);
+    else setTimeout(() => { if (call.active && !call.ending && !call.startedAt) { $("call-status").classList.remove("pulse"); startTimer(); } }, 3500);
     return;
   }
+  await startAI(false);
+}
 
-  try { await openAudio(); }
+// Discreet state cue: a tiny faint dot (pulsing = connecting, steady = AI live). Nothing else changes.
+function setAiUI(state) { const d = $("ai-dot"); d.classList.toggle("on", state === "on"); d.classList.toggle("connecting", state === "connecting"); }
+
+async function startAI(midcall) {
+  const gen = ++call.aiGen;
+  Object.assign(call, { aiOn: true, midcall, ready: false, gotAudio: false, chunks: 0, nextTime: 0, holdUntil: 0 });
+  setAiUI("connecting"); $("call-diag").textContent = "";
+
+  let audio;
+  try { audio = await openAudio(); }
   catch (e) {
+    try { primed && primed.ctx.close(); } catch {} primed = null;
+    if (gen !== call.aiGen) return;
     const msg = e && e.name === "NotAllowedError"
       ? "Microphone blocked. In Safari tap aA → Website Settings → Microphone → Allow, then reload this page."
       : "Microphone unavailable: " + ((e && (e.message || e.name)) || e);
-    showCallError(msg);
-    try { primed && primed.ctx.close(); } catch {} primed = null;
-    return endCall(true, 6000);
+    if (!midcall && !call.startedAt) { call.aiOn = false; showCallError(msg); return endCall(true, 6000); }
+    return stopAI(msg);
   }
+  if (gen !== call.aiGen || !call.active || call.ending) {    // switched off (or hung up) while starting
+    try { audio.stream.getTracks().forEach((t) => t.stop()); audio.ctx.close(); } catch {}
+    return;
+  }
+  Object.assign(call, { ctx: audio.ctx, stream: audio.stream, node: audio.node, sink: audio.sink });
 
-  if (direction === "incoming") {
-    startTimer();
-  } else {
-    // A couple of rings before they "pick up". AI audio is held until the ringback finishes.
-    const t0 = call.ctx.currentTime + 0.1;
-    tone(call.ctx, [440, 480], t0, 2.0, 0.05);
-    call.holdUntil = t0 + 3.4;
+  if (!midcall) {
+    if (call.direction === "incoming") startTimer();
+    else {
+      // A couple of rings before they "pick up". AI audio is held until the ringback finishes.
+      const t0 = call.ctx.currentTime + 0.1;
+      tone(call.ctx, [440, 480], t0, 2.0, 0.05);
+      call.holdUntil = t0 + 3.4;
+    }
   }
-  connectGemini();
-  call.maxTimer = setTimeout(() => endCall(false), settings.maxMin * 60 * 1000);
+  call.aiStartedAt = Date.now();
+  connectGemini(gen);
+  // Cap AI time per call (silent time doesn't count). When reached, the AI drops out; the call stays up.
+  const remaining = Math.max(10, settings.maxMin * 60 - call.aiSeconds);
+  clearTimeout(call.maxTimer);
+  call.maxTimer = setTimeout(() => { if (gen === call.aiGen) stopAI(); }, remaining * 1000);
+}
+
+function teardownAudio() {
+  try { call.ws && call.ws.close(); } catch {}
+  flushPlayback(); stopTones();
+  try { call.node && (call.node.port.onmessage = null); } catch {}
+  try { call.stream && call.stream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { call.ctx && call.ctx.close(); } catch {}
+  call.ws = null; call.ctx = null; call.stream = null; call.node = null; call.sink = null; call.ready = false;
+}
+
+function stopAI(diagMsg = "") {
+  if (!call.aiOn) return;
+  call.aiGen++;                                   // invalidates any in-flight start / socket events
+  if (call.aiStartedAt) call.aiSeconds += (Date.now() - call.aiStartedAt) / 1000;
+  call.aiStartedAt = 0; call.aiOn = false;
+  clearTimeout(call.maxTimer);
+  teardownAudio();
+  setAiUI("off");
+  $("call-diag").textContent = diagMsg;
+  // If this happened while an outgoing call was still "calling…", treat it as connected (silently).
+  if (call.active && !call.ending && !call.startedAt) { $("call-status").classList.remove("pulse"); startTimer(); }
 }
 
 function onAnswered() {
   $("call-diag").textContent = "";
-  if (call.direction === "outgoing") {
+  if (!call.midcall && call.direction === "outgoing" && !call.startedAt) {
     const wait = Math.max(0, (call.holdUntil - call.ctx.currentTime) * 1000);
-    setTimeout(() => { if (call.active) { $("call-status").classList.remove("pulse"); startTimer(); } }, wait);
+    setTimeout(() => { if (call.active && !call.startedAt) { $("call-status").classList.remove("pulse"); startTimer(); } }, wait);
   }
 }
 
@@ -732,15 +796,11 @@ function endCall(remote = false, delay = 1200) {
   if (!call.active || call.ending) return;
   call.ending = true;
   clearTimeout(call.maxTimer); clearInterval(call.timer);
-  const seconds = call.startedAt ? (Date.now() - call.startedAt) / 1000 : 0;
-  try { call.ws && call.ws.close(); } catch {}
-  flushPlayback(); stopTones();
-  try { call.node && (call.node.port.onmessage = null); } catch {}
-  try { call.stream && call.stream.getTracks().forEach((t) => t.stop()); } catch {}
-  try { call.ctx && call.ctx.close(); } catch {}
-  call.ws = null; call.ctx = null; call.stream = null; call.node = null; call.ready = false;
+  if (call.aiOn && call.aiStartedAt) call.aiSeconds += (Date.now() - call.aiStartedAt) / 1000;
+  call.aiOn = false; call.aiStartedAt = 0; call.aiGen++;
+  teardownAudio(); setAiUI("off");
   releaseWakeLock();
-  if (seconds > 0 && !call.screenOnly) recordUsage(seconds);
+  if (call.aiSeconds > 0) recordUsage(call.aiSeconds);
   $("call-status").classList.remove("pulse");
   $("call-status").textContent = "Call Ended";
   setTimeout(() => { call.active = false; renderHome(); show("v-home"); }, delay);
@@ -759,7 +819,20 @@ function recordUsage(seconds) {
 $("v-call").addEventListener("click", () => { if (call.ctx && call.ctx.state !== "running") call.ctx.resume().catch(() => {}); });
 $("b-end").onclick = () => endCall(false);
 $("b-mute").onclick = (e) => { call.muted = !call.muted; e.currentTarget.classList.toggle("active", call.muted); };
-// Cosmetic toggles — a web page can't switch audio outputs, but the screen should look normal.
+// HIDDEN SWITCH: double-tap the caller's photo or name. On → AI voice joins (paid). Again → silent (free).
+// The timer never stops and nothing visible changes except a tiny faint dot in the corner.
+let lastWhoTap = 0;
+document.querySelector("#v-call .who").addEventListener("click", () => {
+  const now = Date.now();
+  if (now - lastWhoTap > 400) { lastWhoTap = now; return; }
+  lastWhoTap = 0;
+  if (!call.active || call.ending) return;
+  if (call.aiOn) return stopAI();
+  if (!settings.apiKey) { $("call-diag").textContent = "Add your Gemini API key in Settings to use the AI voice."; return; }
+  primeAudio();                       // must happen synchronously inside this tap (iPhone rule)
+  startAI(true);
+});
+// Cosmetic — they light up like the real ones but don't change audio.
 for (const id of ["b-speaker", "b-keypad"]) $(id).onclick = (e) => e.currentTarget.classList.toggle("active");
 for (const id of ["b-add", "b-video", "b-contacts"]) $(id).onclick = () => {};
 
