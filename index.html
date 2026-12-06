@@ -753,6 +753,7 @@ async function startAI(midcall) {
     return;
   }
   Object.assign(call, { ctx: audio.ctx, stream: audio.stream, node: audio.node, sink: audio.sink, out: audio.out });
+  audio.stream.getTracks().forEach((t) => (t.onended = () => { if (gen === call.aiGen) stopAI(); }));
 
   if (!midcall) {
     if (call.direction === "incoming") startTimer();
@@ -801,8 +802,9 @@ function onAnswered() {
   }
 }
 
-function startTimer() {
-  call.startedAt = Date.now(); clearInterval(call.timer);
+function startTimer(at = Date.now()) {
+  call.startedAt = at; clearInterval(call.timer);
+  store.set("cs.activeCall", { callerId: call.caller.id, startedAt: at, direction: call.direction, savedAt: Date.now() });
   const upd = () => { $("call-status").textContent = fmt((Date.now() - call.startedAt) / 1000); };
   upd(); call.timer = setInterval(upd, 1000);
 }
@@ -812,6 +814,7 @@ function showCallError(msg) { $("call-err").textContent = msg; $("call-status").
 function endCall(remote = false, delay = 1200) {
   if (!call.active || call.ending) return;
   call.ending = true;
+  try { localStorage.removeItem("cs.activeCall"); } catch {}
   clearTimeout(call.maxTimer); clearInterval(call.timer);
   if (call.aiOn && call.aiStartedAt) call.aiSeconds += (Date.now() - call.aiStartedAt) / 1000;
   call.aiOn = false; call.aiStartedAt = 0; call.aiGen++;
@@ -861,7 +864,42 @@ async function acquireWakeLock() { try { if ("wakeLock" in navigator && !call.wa
 function releaseWakeLock() { try { call.wakeLock && call.wakeLock.release(); } catch {} call.wakeLock = null; }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && (call.active || pendingTimer)) { call.wakeLock = null; acquireWakeLock(); } });
 
+/* ---------------- survive iOS closing the app ----------------
+   iOS suspends web apps in the background and may unload them. The call's start time is saved,
+   so reopening the app drops you straight back onto the same call with the right timer (silent). */
+function restoreCall() {
+  const saved = store.get("cs.activeCall", null);
+  if (!saved) return false;
+  const c = callers.find((x) => x.id === saved.callerId);
+  if (!c || Date.now() - saved.startedAt > 12 * 3600 * 1000) { try { localStorage.removeItem("cs.activeCall"); } catch {} return false; }
+  Object.assign(call, { active: true, ending: false, caller: c, direction: saved.direction, ready: false, muted: false,
+    gotAudio: false, nextTime: 0, holdUntil: 0, startedAt: 0, chunks: 0, usage: { prompt: 0, response: 0, turns: 0 },
+    aiOn: false, aiStartedAt: 0, aiSeconds: 0, midcall: false });
+  $("call-name").textContent = c.name; paintAvatar($("call-av"), c);
+  $("call-bg").style.backgroundImage = c.photo ? `url(${c.photo})` : "";
+  $("call-err").textContent = ""; $("call-diag").textContent = "";
+  document.querySelectorAll("#v-call .cb").forEach((b) => b.classList.remove("active"));
+  $("call-status").classList.remove("pulse");
+  show("v-call"); acquireWakeLock(); setAiUI("off");
+  startTimer(saved.startedAt);
+  return true;
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !call.active || call.ending) return;
+  if (call.startedAt) $("call-status").textContent = fmt((Date.now() - call.startedAt) / 1000);   // instant catch-up
+  // Coming back with the AI on but its audio/mic killed by iOS → go silent; double-tap to bring it back.
+  if (call.aiOn) {
+    const micDead = call.stream && call.stream.getTracks().some((t) => t.readyState === "ended");
+    const ctxDead = call.ctx && (call.ctx.state === "closed" || call.ctx.state === "interrupted");
+    const wsDead = call.ws && call.ws.readyState > 1;
+    if (micDead || ctxDead || wsDead) stopAI();
+    else if (call.ctx && call.ctx.state !== "running") call.ctx.resume().catch(() => {});
+  }
+});
+
 renderHome();
+restoreCall();
 if (!settings.apiKey) setTimeout(() => toast("Tap Settings to add your Gemini API key"), 600);
 </script>
 </body>
